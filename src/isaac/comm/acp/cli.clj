@@ -28,7 +28,9 @@
   (concat
     [["-v" "--verbose" "Log inbound method names to stderr"]
      ["-h" "--help"    "Show help"]]
-    frequencies-cli/frequencies-option-spec
+    (map (fn [[short :as option]]
+           (if (= "-c" short) (assoc option 2 "Scope the ACP client to this crew") option))
+         frequencies-cli/frequencies-option-spec)
     frequencies-cli/override-option-spec))
 
 (defn- parse-option-map [raw-args]
@@ -103,21 +105,6 @@
       (store/registered-store)
       (store/create (nexus/get :state-dir))))
 
-(defn- attach-session-handler [handlers output-writer session-key]
-  (assoc handlers "session/new" (fn [_ _] (server/attach-session-result! output-writer session-key))))
-
-(defn- create-once-handler [handlers output-writer]
-  (let [created (atom nil)
-        original (get handlers "session/new")]
-    (assoc handlers "session/new"
-           (fn [params message]
-             (if-let [session-key @created]
-               (server/attach-session-result! output-writer session-key)
-               (let [result (original params message)]
-                 (when-let [session-key (get-in result [:result :sessionId])]
-                   (reset! created session-key))
-                 result))))))
-
 (def ^:dynamic *verbose-methods?* false)
 
 (defn- line-writer
@@ -163,10 +150,10 @@
   "Reads one JSON-RPC line at a time. session/prompt runs in a future so the
    reader keeps going and a session/cancel reaches the running turn; prompts
    for one session chain, so each session has one prompt at a time and its
-   responses stay in request order. Each prompt is registered with the bridge
+   responses stay in request order. Each admitted prompt is registered with the bridge
    before its future starts, so a cancel read right after it still reaches
    that prompt. Waits for running prompts at end of input."
-  [handlers]
+  [handlers scope]
   (let [reader  (java.io.BufferedReader. (host/in))
         handle! (bound-fn [line] (write-result! (dispatch/handle-line handlers line)))]
     (loop [turns {}]
@@ -179,22 +166,24 @@
                 (binding [*out* *err*]
                   (println method))))
             (if-let [session (prompt-session message)]
-              (let [previous (get turns session)
-                    token    (bridge-cancel/expect-turn! session)]
-                (recur (assoc turns session (future
-                                              (try
-                                                (await-quietly previous)
-                                                (handle! line)
-                                                (finally
-                                                  (bridge-cancel/settle-turn! session token)))))))
+              (let [turn-key (server/prompt-turn-key scope (get-in message [:params :sessionId]))
+                    queue-id (or turn-key session)
+                    previous (get turns queue-id)
+                    token    (when turn-key (bridge-cancel/expect-turn! turn-key))]
+                (recur (assoc turns queue-id (future
+                                               (try
+                                                 (await-quietly previous)
+                                                 (handle! line)
+                                                 (finally
+                                                   (when token (bridge-cancel/settle-turn! turn-key token))))))))
 
               (do (handle! line)
                   (recur turns)))))
         (run! await-quietly (vals turns))))))
 
-(defn- run-loop-verbose [handlers]
+(defn- run-loop-verbose [handlers scope]
   (binding [*verbose-methods?* true]
-    (run-loop handlers)))
+    (run-loop handlers scope)))
 
 (defn- print-error! [message]
   (binding [*out* *err*]
@@ -215,13 +204,18 @@
        (fn []
          (nexus/register! [:state-dir] (:state-dir server-opts))
          (store/register! (or (config/snapshot "ACP CLI local session-store bootstrap") {}) (:state-dir server-opts)))})
-    (let [override    (frequencies-cli/build-override opts)
+    (let [scope       (when (string? (:crew opts)) (:crew opts))
+          scoped-key  (when scope (:session opts))
+          override    (frequencies-cli/build-override opts)
           model-alias (:with-model override)
           ;; Resolve the single session ACP attaches to from the shared
           ;; selection core (--session/--crew/--session-tag/--resume/--prefer/--create).
-          target      (frequencies/resolve-session-targets
-                        (frequencies-cli/build-frequencies opts)
-                        (session-store))]
+          ;; Defer scoped -s lookup to session/new so missing and refused
+          ;; targets have the same wire response and startup behavior.
+          target      (when-not scoped-key
+                        (frequencies/resolve-session-targets
+                          (frequencies-cli/build-frequencies opts)
+                          (session-store)))]
       (cond
         (and model-alias (not (valid-model? server-opts model-alias)))
         (do (print-error! (str "unknown model: " model-alias)) 1)
@@ -238,18 +232,20 @@
         ;; Attach session/new to the single resolver target.
         (let [attached-ids (atom #{})
               cfg          (or (config/snapshot "ACP CLI attach") {})
-              crew-id      (or (:with-crew override) (:crew (:create-identity target))
+              crew-id      (or scope (:with-crew override) (:crew (:create-identity target))
                                (:crew (:session target)) (:crew opts) (defaults/crew-id cfg))
-              attach-key   (when (and (not (:create? target)) (:session-key target)
-                                      (store/get-session (session-store) (:session-key target)))
-                             (:session-key target))
-              server-opts' (cond-> server-opts
+              attach-key   (or scoped-key
+                               (when (and (not (:create? target)) (:session-key target)
+                                          (store/get-session (session-store) (:session-key target)))
+                                 (:session-key target)))
+              server-opts' (cond-> (assoc server-opts
+                                          :crew-scope scope
+                                          :attach-session-key attach-key
+                                          :reuse-created-session? (:create? target))
                              model-alias (assoc :model-override model-alias)
                              (or (:with-crew override) (:crew opts))
                              (assoc :crew-id crew-id))
-              handlers     (cond-> (server/handlers server-opts')
-                             attach-key (attach-session-handler (:output-writer server-opts') attach-key)
-                             (:create? target) (create-once-handler (:output-writer server-opts')))
+              handlers     (server/handlers server-opts')
               handlers     (update handlers "session/new"
                                    (fn [handler]
                                      (fn [params message]
@@ -267,15 +263,17 @@
                                                             (swap! attached-ids conj id)
                                                             channel)))]
               (if (:verbose opts)
-                (run-loop-verbose handlers)
-                (run-loop handlers)))
+                (run-loop-verbose handlers scope)
+                (run-loop handlers scope)))
             (finally
               (doseq [id @attached-ids]
                 (server/detach-live-session! (:output-writer server-opts') id))))
           0)))))
 
-(defn run [opts]
-  (let [errors (frequencies-cli/validate-frequencies-options opts)]
+(defn run [{:keys [crew with-crew] :as opts}]
+  (let [errors (cond-> (frequencies-cli/validate-frequencies-options opts)
+                 (and (string? crew) with-crew (not= crew with-crew))
+                 (conj (str "--with-crew " with-crew " conflicts with -c " crew)))]
     (cond
       (seq errors)
       (do (doseq [error errors] (print-error! error)) 1)

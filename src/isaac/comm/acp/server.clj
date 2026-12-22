@@ -74,6 +74,15 @@
 (defn- crew-str [crew]
   (when crew (if (keyword? crew) (name crew) (str crew))))
 
+(defn- session-not-found [session-id]
+  (str "session not found: " session-id))
+
+(defn- crew-refused? [scope method session-id session]
+  (let [owner (crew-str (:crew session))]
+    (when (and scope session (not= scope owner))
+      (log/warn :acp/crew-refused :method method :sessionId session-id :crew owner :scope scope)
+      true)))
+
 (defn- ambient-cfg []
   (or (config/snapshot "ACP ambient config") {}))
 
@@ -226,27 +235,60 @@
     (when (identical? output-writer (acp-comm/writer channel))
       (comm-registry/detach-session! session-id channel))))
 
-(defn attach-session-result! [output-writer session-key]
+(defn- attach-session-result! [output-writer scope method session-key message]
   (let [session-store (session-store)
         session       (store/get-session session-store session-key)]
-    (if session
-      (do
-        (replay-transcript! output-writer (:id session) (store/active-transcript session-store (:id session)))
-        (attach-live-session! output-writer (:id session))
-        {:sessionId (:id session)})
-      (throw (invalid-params (str "session not found: " session-key))))))
+    (cond
+      (and (nil? scope) (nil? session))
+      (throw (invalid-params (session-not-found session-key)))
 
-(defn- session-load-handler [output-writer _crew-id params _message]
+      (or (nil? session) (crew-refused? scope method session-key session))
+      (crew-error-response message (session-not-found session-key))
+
+      :else
+      (let [id (:id session)]
+        (replay-transcript! output-writer id (store/active-transcript session-store id))
+        (attach-live-session! output-writer id)
+        {:sessionId id}))))
+
+(defn- session-new-route [{:keys [output-writer crew-scope crew-id crew-members cfg
+                                  attach-session-key reuse-created-session?]}]
+  (let [scope   crew-scope
+        created (atom nil)]
+    (fn [{session-name :name :as params} message]
+      (let [target (or attach-session-key @created)]
+        (cond
+          (and scope (not (contains? (resolve-crew-members crew-members (or (config/snapshot "ACP session/new crew") cfg)) scope)))
+          (crew-error-response message (str "unknown crew: " scope))
+
+          (and scope session-name (not= session-name target)
+               (crew-refused? scope "session/new" session-name (store/get-session (session-store) session-name)))
+          (crew-error-response message (session-not-found session-name))
+
+          target
+          (attach-session-result! output-writer scope "session/new" target message)
+
+          :else
+          (let [result (session-new-handler (or scope crew-id) params message)]
+            (when reuse-created-session?
+              (when-let [id (get-in result [:result :sessionId])]
+                (reset! created id)))
+            result))))))
+
+(defn- session-load-handler [output-writer scope params message]
   (if-let [session-id (:sessionId params)]
-    (do
-      (attach-session-result! output-writer session-id)
-      nil)
+    (let [result (attach-session-result! output-writer scope "session/load" session-id message)]
+      (when (:response result) result))
     (throw (invalid-params "sessionId is required"))))
 
-(defn- session-cancel-handler [params _message]
-  (let [session-id (get params :sessionId)]
+(defn- session-cancel-handler [scope params _message]
+  (let [session-id (:sessionId params)
+        session    (when (and scope session-id) (store/get-session (session-store) session-id))]
     (log/info :acp/session-cancel-received :sessionId session-id :params params)
-    (bridge-cancel/cancel! session-id)
+    (if scope
+      (when (and session (not (crew-refused? scope "session/cancel" session-id session)))
+        (bridge-cancel/cancel! (:id session)))
+      (bridge-cancel/cancel! session-id))
     nil))
 
 (defn- emit-status-notification! [output-writer data]
@@ -290,37 +332,64 @@
       :else
       {:stopReason "end_turn"})))
 
-(defn- session-prompt-handler [output-writer crew-members models provider-configs cfg home model-override crew-id params _message]
-  (let [session-id    (get params :sessionId)
-        text          (prompt->text (get params :prompt))
-        session-entry (when session-id (store/get-session (session-store) session-id))
-        cfg*          (or (config/snapshot "ACP session/prompt config base") cfg {})
-        crew-members  (resolve-crew-members crew-members cfg*)
-        effective-cfg (effective-cfg cfg* crew-members (or models {}) (or provider-configs {}))
-        crew-id       (or (:crew session-entry) (:agent session-entry) crew-id
-                          (defaults/crew-id effective-cfg))]
-    (when (nil? session-id)
-      (throw (invalid-params "sessionId is required")))
-    (when (nil? text)
-      (throw (invalid-params "Invalid params: no text in prompt")))
-    (attach-live-session! output-writer session-id)
-    (run-prompt output-writer session-id text {:config         effective-cfg
-                                               :home           home
-                                               :state-dir      (root/current-root)
-                                               :model-override model-override
-                                               :origin         {:kind :acp}
-                                               :crew           crew-id})))
+(defn prompt-turn-key
+  "Cancellation registration for a prompt must not touch another crew's session."
+  [scope session-id]
+  (if scope
+    (when (string? session-id)
+      (try
+        (let [session (store/get-session (session-store) session-id)]
+          (when (= scope (crew-str (:crew session)))
+            (:id session)))
+        ;; The JSON-RPC handler owns store errors; do not terminate stdin here.
+        (catch Exception _ nil)))
+    session-id))
 
-(defn handlers
-  [{:keys [crew-id crew-members models provider-configs cfg home output-writer model-override]}]
+(defn- session-prompt-handler
+  [{:keys [output-writer crew-scope crew-members models provider-configs cfg home model-override crew-id]}
+   params message]
+  (let [session-id    (:sessionId params)
+        scoped?       (some? crew-scope)
+        session-entry (when (and session-id (or (not scoped?) (string? session-id)))
+                        (store/get-session (session-store) session-id))]
+    (cond
+      (and scoped? (some? session-id) (not (string? session-id)))
+      (crew-error-response message "sessionId must be a string")
+
+      (and scoped? session-id
+           (or (nil? session-entry) (crew-refused? crew-scope "session/prompt" session-id session-entry)))
+      (crew-error-response message (session-not-found session-id))
+
+      :else
+      (let [text          (prompt->text (:prompt params))
+            cfg*          (or (config/snapshot "ACP session/prompt config base") cfg {})
+            crew-members  (resolve-crew-members crew-members cfg*)
+            effective-cfg (effective-cfg cfg* crew-members (or models {}) (or provider-configs {}))
+            crew-id       (or crew-scope (:crew session-entry) (:agent session-entry) crew-id
+                              (defaults/crew-id effective-cfg))
+            session-id    (if crew-scope (:id session-entry) session-id)]
+        (when (nil? session-id)
+          (throw (invalid-params "sessionId is required")))
+        (when (nil? text)
+          (throw (invalid-params "Invalid params: no text in prompt")))
+        (attach-live-session! output-writer session-id)
+        (run-prompt output-writer session-id text {:config         effective-cfg
+                                                   :home           home
+                                                   :state-dir      (root/current-root)
+                                                   :model-override model-override
+                                                   :origin         {:kind :acp}
+                                                   :crew           crew-id})))))
+
+(defn handlers [{:keys [crew-id crew-scope cfg output-writer] :as opts}]
   (let [cfg     (or cfg (ambient-cfg) {})
-        crew-id (or crew-id (get-in cfg [:defaults :frequencies :crew]))
-        opts {:crew-members crew-members :models models :provider-configs provider-configs :cfg cfg :home home :crew-id crew-id :model-override model-override}]
-    {"initialize"      (partial initialize-handler opts)
-     "session/new"     (partial session-new-handler crew-id)
-     "session/load"    (partial session-load-handler output-writer crew-id)
-     "session/prompt"  (partial session-prompt-handler output-writer crew-members models provider-configs cfg home model-override crew-id)
-     "session/cancel"  session-cancel-handler}))
+        scope   (crew-str crew-scope)
+        crew-id (or scope crew-id (get-in cfg [:defaults :frequencies :crew]))
+        opts    (assoc opts :cfg cfg :crew-id crew-id :crew-scope scope)]
+    {"initialize"     (partial initialize-handler opts)
+     "session/new"    (session-new-route opts)
+     "session/load"   (partial session-load-handler output-writer scope)
+     "session/prompt" (partial session-prompt-handler opts)
+     "session/cancel" (partial session-cancel-handler scope)}))
 
 (defn dispatch-line
   [opts line]

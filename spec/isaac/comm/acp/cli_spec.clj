@@ -311,9 +311,9 @@
       (should= (first ids) (second ids))
       (should= 1 (count (session-helper/list-sessions state-dir)))))
 
-  (it "fails when --session session does not exist"
+  (it "fails on startup for an unscoped --session that does not exist"
     (let [missing "nonexistent"
-          {:keys [stderr exit]} (run-with-stdin "" (assoc base-opts :session missing :state-dir "/test/acp-missing"))]
+          {:keys [stderr exit]} (run-with-stdin "" (assoc (dissoc base-opts :crew) :session missing :state-dir "/test/acp-missing"))]
       (should= 1 exit)
       (should (str/includes? stderr "session not found"))
       (should (str/includes? stderr missing))))

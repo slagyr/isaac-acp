@@ -97,13 +97,13 @@
 
     (it "requires a session id"
       (should-throw clojure.lang.ExceptionInfo
-                    (#'sut/session-prompt-handler (StringWriter.) nil nil nil nil test-dir nil nil
+                    (#'sut/session-prompt-handler {:output-writer (StringWriter.) :home test-dir}
                                                   {:prompt [{:type "text" :text "Hi"}]}
                                                   nil)))
 
     (it "requires a text prompt"
       (should-throw clojure.lang.ExceptionInfo
-                    (#'sut/session-prompt-handler (StringWriter.) nil nil nil nil test-dir nil nil
+                    (#'sut/session-prompt-handler {:output-writer (StringWriter.) :home test-dir}
                                                   {:sessionId "agent:main:acp:direct:user1"
                                                    :prompt    [{:type "image" :url "https://example.com/cat.png"}]}
                                                   nil)))
@@ -131,14 +131,17 @@
                                                (reset! captured-request request)
                                                {:stopReason "end_turn"})]
           (should= {:stopReason "end_turn"}
-                   (#'sut/session-prompt-handler (StringWriter.) {"main" {:soul "You are Isaac."}} {} nil nil test-dir nil nil
+                   (#'sut/session-prompt-handler {:output-writer  (StringWriter.)
+                                                 :home           test-dir
+                                                 :crew-members   {"main" {:soul "You are Isaac."}}
+                                                 :model-override "telltale"}
                                                   {:sessionId "agent:main:acp:direct:user1"
                                                    :prompt    [{:type "text" :text "Hello"}]}
                                                   nil))
           (should= {"main" {:soul "You are Isaac."}}
                    (get-in @captured-request [:config :crew]))
           (should= test-dir (:home @captured-request))
-          (should= nil (:model-override @captured-request))
+          (should= "telltale" (:model-override @captured-request))
           (should= "main" (:crew @captured-request)))))
 
     (it "resolves crew to nil, never main, when nothing names a crew (isaac-zule)"
@@ -147,7 +150,7 @@
         (with-redefs [sut/run-prompt (fn [_ _ _ request]
                                        (reset! captured-request request)
                                        {:stopReason "end_turn"})]
-          (#'sut/session-prompt-handler (StringWriter.) {} {} nil {} test-dir nil nil
+          (#'sut/session-prompt-handler {:output-writer (StringWriter.) :home test-dir :crew-members {} :cfg {}}
                                         {:sessionId "agent:none:acp:direct:user1"
                                          :prompt    [{:type "text" :text "Hello"}]}
                                         nil)
@@ -167,7 +170,7 @@
         (with-redefs [sut/run-prompt (fn [_ _ _ request]
                                        (reset! captured-config (:config request))
                                        {:stopReason "end_turn"})]
-          (#'sut/session-prompt-handler (StringWriter.) nil nil nil stale-cfg test-dir nil nil
+          (#'sut/session-prompt-handler {:output-writer (StringWriter.) :home test-dir :cfg stale-cfg}
                                         {:sessionId "agent:main:acp:direct:user1"
                                          :prompt    [{:type "text" :text "Hello"}]}
                                         nil)

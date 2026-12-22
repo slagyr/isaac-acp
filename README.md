@@ -26,6 +26,10 @@ Declare the module in your Isaac config's `:modules` map:
 
 Isaac's loader picks up the manifest and registers the `acp` subcommand.
 
+Use `isaac acp -c <crew>` to scope the client to that crew. Load, prompt,
+cancel, and `-s` attachment treat sessions outside the scope as missing.
+`--with-crew` cannot override the scope. Without `-c`, the client is unscoped.
+
 ## Development
 
 ```bash

@@ -22,7 +22,6 @@ Feature: ACP crew scope
       | type    | message.role | message.content |
       | message | user         | tide tables     |
 
-  @wip
   Scenario: a scoped client cannot load another crew's session
     Given stdin is:
       """
@@ -39,7 +38,6 @@ Feature: ACP crew scope
       | level | event             | method       | sessionId | crew     | scope |
       | :warn | :acp/crew-refused | session/load | harbor    | cordelia | ketch |
 
-  @wip
   Scenario: a scoped client cannot prompt another crew's session
     Given stdin is:
       """
@@ -54,7 +52,6 @@ Feature: ACP crew scope
       | type    | message.role | message.content |
       | message | user         | avast           |
 
-  @wip
   Scenario: a refused cancel request answers like a cancel of a missing session
     Given stdin is:
       """
@@ -68,7 +65,6 @@ Feature: ACP crew scope
       | level | event             | method         | sessionId |
       | :warn | :acp/crew-refused | session/cancel | harbor    |
 
-  @wip
   Scenario: a refused cancel notification gets no response
     Given stdin is:
       """
@@ -80,7 +76,6 @@ Feature: ACP crew scope
       | level | event             | method         | sessionId |
       | :warn | :acp/crew-refused | session/cancel | harbor    |
 
-  @wip
   Scenario: a scoped client cannot attach to another crew's session with -s
     Given stdin is:
       """
@@ -93,7 +88,6 @@ Feature: ACP crew scope
       | error.message | #"session not found: harbor" |
     And the stdout does not contain "tide tables"
 
-  @wip
   Scenario: an unknown crew cannot create a session
     Given stdin is:
       """
@@ -106,14 +100,12 @@ Feature: ACP crew scope
       | error.message | #"unknown crew: davyjones" |
     And the session count is 2
 
-  @wip
   Scenario: --with-crew cannot widen the scope
     Given stdin is empty
     When isaac is run with "acp -c ketch --with-crew cordelia"
     Then the stderr contains "--with-crew cordelia conflicts with -c ketch"
     And the exit code is 1
 
-  @wip
   Scenario: an unscoped client can load any crew's session
     Given stdin is:
       """
